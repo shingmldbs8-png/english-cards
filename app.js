@@ -680,21 +680,56 @@ function rerender() { if (tab === "today") renderToday(); else if (tab === "arch
 // 아티팩트에서는 Claude 음성으로 읽고, 안 되면 브라우저 음성으로 읽음
 let tts = null;
 cap("tts").then(t => { tts = t; });
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const SILENT_HINT = IS_IOS
+  ? "소리가 안 나면 아이폰 왼쪽 옆의 무음 스위치를 끄고 볼륨을 올려 주세요"
+  : "소리가 안 나면 미디어 볼륨을 올려 주세요";
 function speak(text) {
+  const clean = text.replace(/\.\.\./g, "");
   if (tts) {
-    tts.speak(text.replace(/\.\.\./g, ""), { language: "en", rate: state.settings.rate }).catch(() => speakBrowser(text));
+    tts.speak(clean, { language: "en", rate: state.settings.rate }).catch(err => {
+      const code = err && err.code;
+      // 듣는 사람이 멈춘 경우는 그대로 두고, Claude 음성을 못 쓰면 폰 음성으로 읽음
+      if (code === "stopped") return;
+      if (code === "busy" || code === "rate_limited") { toast("잠시 후 다시 눌러 주세요"); return; }
+      if (code === "no_gesture") { toast("한 번 더 눌러 주세요"); return; }
+      if (code === "not_granted") { toast("이 페이지의 읽어 주기가 꺼져 있어요. 페이지 메뉴의 권한에서 켤 수 있어요"); return; }
+      speakBrowser(clean);   // unavailable, upstream_error 등: 폰 음성으로 읽음
+    });
     return;
   }
-  speakBrowser(text);
+  speakBrowser(clean);
+}
+
+// 폰 음성: 영어(미국) 목소리를 골라 둠. 아이폰은 목소리 목록이 늦게 들어와서 바뀔 때마다 다시 고름
+let enVoice = null;
+function pickVoice() {
+  if (!("speechSynthesis" in window)) return;
+  const vs = speechSynthesis.getVoices();
+  enVoice = vs.find(v => /^en[-_]US$/i.test(v.lang) && v.localService)
+    || vs.find(v => /^en[-_]US/i.test(v.lang))
+    || vs.find(v => /^en/i.test(v.lang)) || null;
+}
+if ("speechSynthesis" in window) {
+  pickVoice();
+  speechSynthesis.addEventListener && speechSynthesis.addEventListener("voiceschanged", pickVoice);
 }
 function speakBrowser(text) {
-  if (!("speechSynthesis" in window)) { toast("이 브라우저는 음성을 지원하지 않아요"); return; }
-  speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text.replace(/\.\.\./g, ""));
-  u.lang = "en-US"; u.rate = state.settings.rate;
-  const v = speechSynthesis.getVoices().find(v => /^en[-_]US/i.test(v.lang));
-  if (v) u.voice = v;
-  speechSynthesis.speak(u);
+  const synth = window.speechSynthesis;
+  if (!synth || typeof SpeechSynthesisUtterance === "undefined") { toast("이 브라우저는 발음 듣기를 지원하지 않아요"); return; }
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "en-US"; u.rate = state.settings.rate; u.volume = 1;
+  if (!enVoice) pickVoice();
+  if (enVoice) u.voice = enVoice;
+  let started = false;
+  u.onstart = () => { started = true; };
+  u.onerror = e => { if (e.error !== "interrupted" && e.error !== "canceled") toast("발음을 재생하지 못했어요. " + SILENT_HINT); };
+  const go = () => { try { synth.resume(); } catch (e) {} synth.speak(u); };
+  // 아이폰은 이전 음성을 끊자마자 새로 읽으면 멈춰 버려서, 읽는 중일 때만 끊고 잠깐 뒤에 읽음
+  if (synth.speaking || synth.pending) { synth.cancel(); setTimeout(go, 120); }
+  else go();
+  // 1.5초 안에 소리가 시작되지 않으면 원인을 알려 줌
+  setTimeout(() => { if (!started) toast(SILENT_HINT); }, 1500);
 }
 
 // ───────── 이벤트 ─────────
