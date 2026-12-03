@@ -12,6 +12,29 @@ const EXPR_ORDER = ["small", "daily", "biz", "grammar"]; // 표현은 이 순서
 const KEY = "engcards.v1";
 const BY_ID = Object.fromEntries(CARDS.map(c => [c.id, c]));
 
+// ───────── 실행 환경 ─────────
+// claude.ai 아티팩트 안에서 열리면 true (아티팩트용 HTML이 미리 표시해 둠)
+const ART = window.ENG_ARTIFACT === true;
+// 미리알림 등에 붙일 앱 주소
+const APP_URL = window.ENG_APP_URL || (location.origin + location.pathname);
+// 아티팩트 기능(Claude 대화, 음성, 저장 등)을 불러옴. 없으면 null
+const capCache = {};
+function cap(name) {
+  if (!ART) return Promise.resolve(null);
+  if (capCache[name]) return capCache[name];
+  capCache[name] = new Promise(resolve => {
+    const tryUse = () => {
+      if (window.claude && typeof window.claude.use === "function") {
+        window.claude.use(name).then(resolve, () => resolve(null));
+        return true;
+      }
+      return false;
+    };
+    if (!tryUse()) setTimeout(() => { if (!tryUse()) resolve(null); }, 1500);
+  });
+  return capCache[name];
+}
+
 // ───────── 저장 ─────────
 function defaults() {
   return { history: {}, rounds: {}, ptr: 0, marks: {}, chats: {}, settings: { expr: 2, word: 1, rate: 0.9, autoSpeak: false } };
@@ -25,7 +48,55 @@ function load() {
 }
 let state = load();
 function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { toast("저장 공간에 쓸 수 없어요"); }
+  try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { if (!remoteRef) toast("저장 공간에 쓸 수 없어요"); }
+  scheduleRemote();
+}
+
+// 아티팩트에서는 기록을 내 Claude 계정(나만 보는 저장소)에도 저장해서 기기를 바꿔도 이어짐
+let remoteRef = null, remoteTimer = null, remoteBusy = false, remotePending = false;
+function remotePayload() {
+  const { chats, ...rest } = state;          // 대화 내용은 크기가 커서 이 기기에만 둠
+  const settings = { ...rest.settings };
+  delete settings.apiKey;
+  return { json: JSON.stringify({ ...rest, settings }), updated: Date.now() };
+}
+function scheduleRemote() {
+  if (!remoteRef) return;
+  clearTimeout(remoteTimer);
+  remoteTimer = setTimeout(pushRemote, 1200);
+}
+async function pushRemote() {
+  if (!remoteRef) return;
+  if (remoteBusy) { remotePending = true; return; }   // 한 번에 하나씩만 씀
+  remoteBusy = true;
+  try { await remoteRef.set(remotePayload()); } catch (e) { /* 다음 저장 때 다시 시도 */ }
+  remoteBusy = false;
+  if (remotePending) { remotePending = false; pushRemote(); }
+}
+async function initRemote() {
+  const [db, user] = await Promise.all([cap("db"), cap("user")]);
+  if (!db || !user) return;
+  let uid = null;
+  try { uid = await user.id(); } catch (e) { uid = null; }
+  if (!uid) return;
+  const ref = db.doc("data/users/" + uid + "/state");
+  let remote = null;
+  try {
+    const snap = await ref.get();
+    if (snap.exists) remote = JSON.parse(snap.data().json || "{}");
+  } catch (e) { return; }
+  remoteRef = ref;
+  const localDays = Object.keys(state.history).length;
+  const remoteDays = remote && remote.history ? Object.keys(remote.history).length : 0;
+  if (remote && remoteDays >= localDays) {
+    // 계정에 저장된 기록이 더 많으면 그걸 씀 (이 기기의 대화 내용은 유지)
+    const d = defaults();
+    state = { ...d, ...remote, chats: state.chats, settings: { ...d.settings, ...(remote.settings || {}) } };
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+    if (tab !== "chat") show(tab);
+  } else {
+    pushRemote();
+  }
 }
 
 // ───────── 날짜 ─────────
@@ -81,7 +152,7 @@ function ensureToday() {
 
 // 서비스워커(백그라운드 알림)가 읽을 수 있게 마지막 학습일과 알림 시간을 남김
 function writeMeta() {
-  if (!("caches" in window)) return;
+  if (ART || !("caches" in window)) return;
   const meta = { last: todayStr(), remind: state.settings.remind || "08:00" };
   caches.open("engcards-meta").then(c => c.put("./__meta", new Response(JSON.stringify(meta)))).catch(() => {});
 }
@@ -129,8 +200,13 @@ function actionsHtml(c) {
     '<button type="button" class="btn ' + (m.star ? "on-star" : "") + '" data-act="star" data-id="' + c.id + '">' + (m.star ? ICON.starOn : ICON.star) + "즐겨찾기</button>" +
     '<button type="button" class="btn ' + (m.known ? "on-known" : "") + '" data-act="known" data-id="' + c.id + '">' + ICON.check + (m.known ? "외웠어요" : "외웠어요?") + "</button>" +
     '<button type="button" class="btn" data-act="chat" data-id="' + c.id + '">' + ICON.chat + "대화 연습</button>" +
-    '<button type="button" class="btn" data-act="claudeapp" data-id="' + c.id + '">' + ICON.copy + "Claude 앱에서 연습</button>" +
+    claudeLink(c, "Claude 앱에서 연습") +
     "</div>";
+}
+// 진짜 링크(<a>)로 만들어야 아이폰·아티팩트에서도 막히지 않고 열림. 누를 때 문장도 복사함
+function claudeLink(c, label) {
+  return '<a class="btn" href="' + esc("https://claude.ai/new?q=" + encodeURIComponent(practicePrompt(c))) +
+    '" target="_blank" rel="noopener" data-act="claudeapp" data-id="' + c.id + '">' + ICON.copy + esc(label) + "</a>";
 }
 function exHtml(c) {
   return '<div class="ex"><div><p class="ex-en">' + esc(c.ex) + '</p><p class="ex-ko">' + esc(c.exKo) + "</p></div>" +
@@ -255,26 +331,28 @@ function renderSettings() {
       '알림에 붙은 링크를 누르면 영어 앱이 바로 열려요.' +
     "</div>" +
     '<div class="set-row" style="display:block"><div>공유가 안 될 때<small>아래 글을 길게 눌러 복사한 뒤 미리알림에 직접 붙여 넣으세요</small></div>' +
-      '<input type="text" id="rem-text" class="keyinput" readonly value="' + esc("오늘의 영어 공부하기 " + location.origin + location.pathname) + '"></div>' +
+      '<input type="text" id="rem-text" class="keyinput" readonly value="' + esc("오늘의 영어 공부하기 " + APP_URL) + '"></div>' +
     "</div>" +
     '<h2 class="sec">다른 알림 방법</h2><div class="set">' +
     '<div class="set-row"><div>알림 시간<small>캘린더 알림과 앱 알림에 쓰여요</small></div><input type="time" id="s-time" value="' + (s.remind || "08:00") + '" style="padding:8px;border-radius:10px;border:1px solid var(--border);background:var(--surface2)"></div>' +
     '<div class="set-row"><div>캘린더에 알림 추가<small>받은 파일을 열고 캘린더에 추가를 눌러 주세요</small></div><button type="button" class="btn" id="b-ics">추가하기</button></div>' +
-    '<div class="set-row"><div>앱 알림 켜기<small>안드로이드 크롬에 설치한 경우만 돼요</small></div><button type="button" class="btn" id="b-notify">켜기</button></div>' +
+    (ART ? "" : '<div class="set-row"><div>앱 알림 켜기<small>안드로이드 크롬에 설치한 경우만 돼요</small></div><button type="button" class="btn" id="b-notify">켜기</button></div>') +
     "</div>" +
     '<h2 class="sec">AI 대화 연습</h2><div class="set">' +
-    '<div class="set-row" style="display:block"><div>Claude API 키<small>console.anthropic.com에서 직접 발급한 키를 넣어 주세요. 이 기기에만 저장되고 백업 파일에는 들어가지 않아요. 대화할 때마다 요금이 들어요.</small></div>' +
-    '<input type="password" id="s-key" class="keyinput" placeholder="sk-ant-..." autocomplete="off" value="' + esc(s.apiKey || "") + '"></div>' +
-    '<div class="set-row"><div>대화 모델<small>Opus가 가장 똑똑하고, Haiku가 가장 저렴해요</small></div><select id="s-model">' +
-      [["claude-opus-5-5", "Opus 5.5"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["claude-haiku-5-5", "Haiku 5.5"]].map(([v, n]) => '<option value="' + v + '"' + (v === (s.model || "claude-opus-5-5") ? " selected" : "") + ">" + n + "</option>").join("") + "</select></div>" +
+    (ART
+      ? '<div class="set-row" style="display:block"><div>Claude 계정으로 대화<small>claude.ai에서 열면 API 키 없이 바로 대화할 수 있어요. 처음 대화할 때 한 번 허락을 물어봐요.</small></div></div>'
+      : '<div class="set-row" style="display:block"><div>Claude API 키<small>console.anthropic.com에서 직접 발급한 키를 넣어 주세요. 이 기기에만 저장되고 백업 파일에는 들어가지 않아요. 대화할 때마다 요금이 들어요.</small></div>' +
+        '<input type="password" id="s-key" class="keyinput" placeholder="sk-ant-..." autocomplete="off" value="' + esc(s.apiKey || "") + '"></div>' +
+        '<div class="set-row"><div>대화 모델<small>Opus가 가장 똑똑하고, Haiku가 가장 저렴해요</small></div><select id="s-model">' +
+        [["claude-opus-5-5", "Opus 5.5"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["claude-haiku-5-5", "Haiku 5.5"]].map(([v, n]) => '<option value="' + v + '"' + (v === (s.model || "claude-opus-5-5") ? " selected" : "") + ">" + n + "</option>").join("") + "</select></div>") +
     '<div class="set-row"><div>AI 답 소리 내어 읽기</div><select id="s-auto"><option value="0"' + (s.autoSpeak ? "" : " selected") + '>끄기</option><option value="1"' + (s.autoSpeak ? " selected" : "") + ">켜기</option></select></div>" +
     "</div>" +
     '<h2 class="sec">백업</h2><div class="set">' +
     '<div class="set-row"><div>기록 내보내기<small>파일로 저장해 두면 폰을 바꿔도 이어서 할 수 있어요</small></div><button type="button" class="btn" id="b-export">내보내기</button></div>' +
     '<div class="set-row"><div>기록 가져오기</div><label class="btn" style="cursor:pointer">가져오기<input type="file" id="b-import" accept="application/json,.json" hidden></label></div>' +
-    '<div class="set-row"><div class="danger">모든 기록 지우기</div><button type="button" class="btn danger" id="b-reset">지우기</button></div>' +
+    '<div class="set-row"><div class="danger">모든 기록 지우기<small id="reset-note">받은 카드, 즐겨찾기, 진도가 모두 지워져요</small></div><button type="button" class="btn danger" id="b-reset">지우기</button></div>' +
     "</div>" +
-    '<p class="meta" style="margin:8px 4px 24px">카드 ' + CARDS.length + "개 수록 · 기록은 이 기기의 브라우저에만 저장돼요.</p>";
+    '<p class="meta" style="margin:8px 4px 24px">카드 ' + CARDS.length + "개 수록 · " + (remoteRef ? "기록은 내 Claude 계정에 저장돼서 다른 기기에서도 이어져요." : "기록은 이 기기의 브라우저에만 저장돼요.") + "</p>";
 
   $("#s-expr").onchange = e => { s.expr = +e.target.value; save(); toast("내일부터 표현 " + s.expr + "개"); };
   $("#s-word").onchange = e => { s.word = +e.target.value; save(); toast("내일부터 단어 " + s.word + "개"); };
@@ -282,8 +360,8 @@ function renderSettings() {
   $("#s-time").onchange = e => { s.remind = e.target.value; save(); writeMeta(); };
   // 아이폰 공유 창 → 미리알림: 제목과 링크가 붙은 항목이 바로 만들어짐
   $("#b-rem").onclick = () => {
-    const appUrl = location.origin + location.pathname;
-    if (navigator.share) {
+    const appUrl = APP_URL;
+    if (navigator.share && !ART) {
       navigator.share({ title: "오늘의 영어 공부하기", text: "오늘의 영어 공부하기", url: appUrl })
         .catch(err => { if (err && err.name !== "AbortError") toast("공유 창을 열지 못했어요. 아래 글을 복사해 주세요"); });
     } else {
@@ -292,10 +370,10 @@ function renderSettings() {
     }
   };
   $("#rem-text").addEventListener("focus", e => e.target.setSelectionRange(0, e.target.value.length));
-  $("#s-key").onchange = e => { s.apiKey = e.target.value.trim(); save(); toast(s.apiKey ? "API 키를 저장했어요" : "API 키를 지웠어요"); };
-  $("#s-model").onchange = e => { s.model = e.target.value; save(); };
+  if ($("#s-key")) $("#s-key").onchange = e => { s.apiKey = e.target.value.trim(); save(); toast(s.apiKey ? "API 키를 저장했어요" : "API 키를 지웠어요"); };
+  if ($("#s-model")) $("#s-model").onchange = e => { s.model = e.target.value; save(); };
   $("#s-auto").onchange = e => { s.autoSpeak = e.target.value === "1"; save(); };
-  $("#b-notify").onclick = async () => {
+  if ($("#b-notify")) $("#b-notify").onclick = async () => {
     if (!("Notification" in window)) { toast("이 브라우저는 알림을 지원하지 않아요"); return; }
     const p = await Notification.requestPermission();
     if (p !== "granted") { toast("알림이 허용되지 않았어요"); return; }
@@ -318,21 +396,12 @@ function renderSettings() {
       "RRULE:FREQ=DAILY", "SUMMARY:오늘의 영어 공부하기", "DESCRIPTION:오늘의 영어 앱을 열어 카드를 확인하세요",
       "BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:오늘의 영어 공부 시간이에요", "TRIGGER:PT0M", "END:VALARM",
       "END:VEVENT", "END:VCALENDAR"].join("\r\n");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
-    a.download = "english-daily-reminder.ics";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    saveFile("english-daily-reminder.ics", new Blob([ics], { type: "text/calendar" }));
   };
   $("#b-export").onclick = () => {
     const copy = { ...state, settings: { ...state.settings } };
     delete copy.settings.apiKey; // 키는 백업에 넣지 않음
-    const blob = new Blob([JSON.stringify(copy, null, 1)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "english-cards-backup-" + todayStr() + ".json";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    saveFile("english-cards-backup-" + todayStr() + ".json", new Blob([JSON.stringify(copy, null, 1)], { type: "application/json" }));
   };
   $("#b-import").onchange = e => {
     const f = e.target.files[0]; if (!f) return;
@@ -346,8 +415,15 @@ function renderSettings() {
       save(); toast("기록을 가져왔어요"); renderSettings();
     }).catch(() => toast("백업 파일을 읽지 못했어요"));
   };
+  let resetArmed = false;
   $("#b-reset").onclick = () => {
-    if (!confirm("받은 카드, 즐겨찾기, 진도가 모두 지워져요. 계속할까요?")) return;
+    if (!resetArmed) {
+      resetArmed = true;
+      $("#b-reset").textContent = "정말 지우기";
+      $("#reset-note").textContent = "되돌릴 수 없어요. 한 번 더 누르면 지워져요";
+      setTimeout(() => { if ($("#b-reset")) { resetArmed = false; $("#b-reset").textContent = "지우기"; $("#reset-note").textContent = "받은 카드, 즐겨찾기, 진도가 모두 지워져요"; } }, 5000);
+      return;
+    }
     state = defaults(); save(); toast("모두 지웠어요"); renderSettings();
   };
 }
@@ -383,6 +459,7 @@ async function getSdk() {
   return sdk;
 }
 async function askClaude(c, msgs) {
+  if (ART) return askClaudeArtifact(c, msgs);
   const Anthropic = await getSdk();
   const s = state.settings;
   const client = new Anthropic({ apiKey: s.apiKey, dangerouslyAllowBrowser: true });
@@ -403,7 +480,25 @@ async function askClaude(c, msgs) {
   if (!text.trim()) throw new Error("empty");
   return splitReply(text);
 }
+// 아티팩트에서는 보고 있는 사람의 Claude 계정으로 바로 대화 (API 키 필요 없음)
+async function askClaudeArtifact(c, msgs) {
+  const sample = await cap("sample");
+  if (!sample) throw { code: "unavailable" };
+  const conv = msgs.map((m, i) => ({
+    role: m.role,
+    content: m.role === "assistant" ? m.en + "\n---\n" + m.fb
+      : (i === 0 ? systemPrompt(c) + "\n\n" : "") + m.text
+  }));
+  const r = await sample(conv, { cache: false });
+  const text = (r && r.text) || "";
+  if (!text.trim()) throw new Error("empty");
+  return splitReply(text);
+}
 function errText(err) {
+  if (err && err.code === "not_granted") return "Claude 사용을 허락하지 않아서 대화를 할 수 없어요. 아래 'Claude 앱에서 연습'을 써 보세요.";
+  if (err && err.code === "rate_limited") return "요청이 너무 많아요. 잠시 후 다시 보내 주세요.";
+  if (err && err.code === "unavailable") return "여기서는 Claude 대화를 쓸 수 없어요. 'Claude 앱에서 연습'을 써 보세요.";
+  if (err && err.code) return "답을 받지 못했어요. 잠시 후 다시 보내 주세요.";
   const A = sdk;
   if (A && err instanceof A.AuthenticationError) return "API 키가 올바르지 않아요. 설정에서 키를 확인해 주세요.";
   if (A && err instanceof A.PermissionDeniedError) return "이 키로는 이 모델을 쓸 수 없어요. 설정에서 다른 모델을 골라 보세요.";
@@ -422,6 +517,23 @@ function practicePrompt(c) {
     "예문: " + c.ex + "\n" +
     "이걸 쓸 만한 짧은 일상 상황극을 영어로 시작해 줘. 한 번에 1~3문장만 말하고, 내가 답할 수 있게 질문으로 끝내 줘.\n" +
     "내가 영어로 답하면, 대화를 이어 가면서 아래에 한국어로 짧게 피드백해 줘. 틀린 문장은 고친 문장과 이유를, 오늘 " + kind + eul + " 자연스럽게 썼는지도 알려 줘.";
+}
+// 파일 저장: 아티팩트는 downloads 기능, 그 밖에는 내려받기 링크
+let downloads = null;
+cap("downloads").then(d => { downloads = d; });
+function saveFile(filename, blob) {
+  if (ART) {
+    if (!downloads) { toast("여기서는 파일을 저장할 수 없어요"); return; }
+    downloads.save({ filename, data: blob }).then(
+      () => toast("저장했어요"),
+      err => { if (!err || err.code !== "dismissed") toast("파일을 저장하지 못했어요"); });
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 // 아이폰은 버튼을 누른 그 순간에만 복사를 허락하므로, 기다리지 말고 바로 복사를 시작함
 function copyLegacy(text) {
@@ -443,10 +555,8 @@ function copyText(text) {
   return Promise.resolve(copyLegacy(text));
 }
 function openClaudeApp(c) {
-  const text = practicePrompt(c);
-  const copying = copyText(text);                       // 누른 순간 복사 시작
-  window.open("https://claude.ai/new?q=" + encodeURIComponent(text), "_blank", "noopener"); // 누른 순간 열기
-  copying.then(ok => toast(ok ? "연습 문장을 복사했어요. 입력 칸이 비어 있으면 붙여 넣으세요" : "복사가 안 됐어요. Claude에서 직접 입력해 주세요"));
+  // 링크는 브라우저가 열어 주고, 여기서는 누른 순간 문장만 복사함
+  copyText(practicePrompt(c)).then(ok => toast(ok ? "연습 문장을 복사했어요. 입력 칸이 비어 있으면 붙여 넣으세요" : "Claude가 열리면 입력 칸의 문장을 그대로 보내세요"));
 }
 
 function openChat(id) { if (tab !== "chat") backTab = tab; chatId = id; chatErr = ""; show("chat"); }
@@ -475,9 +585,9 @@ function renderChat() {
   const msgs = state.chats[chatId] || [];
   const last = msgs[msgs.length - 1];
   let h = '<div class="target"><span class="badge b-' + c.c + '">' + CATS[c.c].name + "</span><b style=\"margin-top:6px\">" + esc(c.en) + "</b>" + esc(c.ko) + "</div>";
-  if (!state.settings.apiKey) {
+  if (!ART && !state.settings.apiKey) {
     h += '<div class="card"><p style="margin:0 0 12px;line-height:1.6">이 화면에서 대화하려면 설정에서 Claude API 키를 넣어야 해요(요금 별도).<br>키 없이 하려면 Claude 앱에서 연습하세요. 프로 구독이면 추가 요금이 없어요.</p>' +
-      '<div class="actions"><button type="button" class="btn" data-act="claudeapp" data-id="' + c.id + '">' + ICON.copy + 'Claude 앱에서 연습</button>' +
+      '<div class="actions">' + claudeLink(c, "Claude 앱에서 연습") +
       '<button type="button" class="btn" data-tab="settings">설정으로 가기</button></div></div>';
     $("#view-chat").innerHTML = h + '<button type="button" class="btn" data-act="chatback">← 돌아가기</button>';
     return;
@@ -492,11 +602,12 @@ function renderChat() {
   });
   if (chatBusy) h += '<div class="typing">Claude가 답을 쓰는 중…</div>';
   h += "</div>";
-  if (chatErr) h += '<div class="err">' + esc(chatErr) + ' <button type="button" class="btn" data-act="retry">다시 보내기</button></div>';
+  if (chatErr) h += '<div class="err">' + esc(chatErr) + '</div><div class="actions" style="margin:0 0 12px"><button type="button" class="btn" data-act="retry">다시 보내기</button>' + claudeLink(c, "Claude 앱에서 연습") + "</div>";
   const canType = !chatBusy && last && last.role === "assistant";
+  const canMic = ART ? !!dictation : !!(window.SpeechRecognition || window.webkitSpeechRecognition);
   h += '<div class="composer">' +
-    '<textarea id="chat-in" rows="1" placeholder="영어로 답해 보세요" ' + (canType ? "" : "disabled") + "></textarea>" +
-    (window.SpeechRecognition || window.webkitSpeechRecognition ? '<button type="button" class="btn" data-act="mic" aria-label="말로 입력" ' + (canType ? "" : "disabled") + ">" + ICON.mic + "</button>" : "") +
+    '<textarea id="chat-in" rows="1" placeholder="영어로 답해 보세요" aria-label="영어로 답하기" ' + (canType ? "" : "disabled") + "></textarea>" +
+    (canMic ? '<button type="button" class="btn" data-act="mic" aria-label="말로 입력" ' + (canType ? "" : "disabled") + ">" + ICON.mic + "</button>" : "") +
     '<button type="button" class="btn" data-act="send" aria-label="보내기" ' + (canType ? "" : "disabled") + ">" + ICON.send + "</button></div>" +
     '<div id="chat-in-err" class="err" hidden></div>' +
     '<div class="actions"><button type="button" class="btn" data-act="chatback">← 돌아가기</button>' +
@@ -518,7 +629,29 @@ function submitChat() {
   if (!v) { const e = $("#chat-in-err"); e.textContent = "답을 먼저 입력해 주세요."; e.hidden = false; return; }
   sendChat(v);
 }
+// 아티팩트용 음성 입력: 누른 순간 바로 시작해야 해서 미리 불러 둠
+let dictation = null, dictListening = false;
+cap("dictation").then(d => {
+  dictation = d;
+  if (!d) return;
+  d.onFinal(({ text }) => { const ta = $("#chat-in"); if (ta && text) ta.value = (ta.value ? ta.value + " " : "") + text; });
+  d.onState(({ state: st }) => {
+    dictListening = st === "listening" || st === "starting";
+    const b = document.querySelector('[data-act="mic"]');
+    if (b) b.setAttribute("aria-pressed", String(dictListening));
+  });
+  if (tab === "chat") renderChat();
+});
 function listen(btn) {
+  if (ART) {
+    if (!dictation) return;
+    if (dictListening) { dictation.stop().catch(() => {}); return; }
+    dictation.start({ language: "en-US" }).catch(err => {
+      toast(err && err.code === "not_granted" ? "마이크를 허락하지 않아서 글로 입력해 주세요" : "음성 입력을 시작하지 못했어요");
+    });
+    toast("영어로 말해 보세요. 다시 누르면 멈춰요");
+    return;
+  }
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const r = new SR();
   r.lang = "en-US"; r.interimResults = false;
@@ -544,7 +677,17 @@ function show(t) {
 function rerender() { if (tab === "today") renderToday(); else if (tab === "archive") renderArchive(); }
 
 // ───────── 발음 ─────────
+// 아티팩트에서는 Claude 음성으로 읽고, 안 되면 브라우저 음성으로 읽음
+let tts = null;
+cap("tts").then(t => { tts = t; });
 function speak(text) {
+  if (tts) {
+    tts.speak(text.replace(/\.\.\./g, ""), { language: "en", rate: state.settings.rate }).catch(() => speakBrowser(text));
+    return;
+  }
+  speakBrowser(text);
+}
+function speakBrowser(text) {
   if (!("speechSynthesis" in window)) { toast("이 브라우저는 음성을 지원하지 않아요"); return; }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text.replace(/\.\.\./g, ""));
@@ -594,7 +737,8 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && ta
 
 show("today");
 
-if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
+if (ART) initRemote();
+if (!ART && "serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
   const hadController = !!navigator.serviceWorker.controller;
   let reloaded = false;
   // 새 버전이 설치되면 한 번 새로고침해서 바로 보여 줌 (처음 설치 때는 제외)
