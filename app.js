@@ -352,7 +352,7 @@ function renderSettings() {
     '<div class="set-row"><div>기록 가져오기</div><label class="btn" style="cursor:pointer">가져오기<input type="file" id="b-import" accept="application/json,.json" hidden></label></div>' +
     '<div class="set-row"><div class="danger">모든 기록 지우기<small id="reset-note">받은 카드, 즐겨찾기, 진도가 모두 지워져요</small></div><button type="button" class="btn danger" id="b-reset">지우기</button></div>' +
     "</div>" +
-    '<p class="meta" style="margin:8px 4px 24px">카드 ' + CARDS.length + "개 수록 · " + (remoteRef ? "기록은 내 Claude 계정에 저장돼서 다른 기기에서도 이어져요." : "기록은 이 기기의 브라우저에만 저장돼요.") + "</p>";
+    '<p class="meta" style="margin:8px 4px 24px">버전 ' + APP_VERSION + " · 카드 " + CARDS.length + "개 수록 · " + (remoteRef ? "기록은 내 Claude 계정에 저장돼서 다른 기기에서도 이어져요." : "기록은 이 기기의 브라우저에만 저장돼요.") + "</p>";
 
   $("#s-expr").onchange = e => { s.expr = +e.target.value; save(); toast("내일부터 표현 " + s.expr + "개"); };
   $("#s-word").onchange = e => { s.word = +e.target.value; save(); toast("내일부터 단어 " + s.word + "개"); };
@@ -680,6 +680,25 @@ function rerender() { if (tab === "today") renderToday(); else if (tab === "arch
 // 아티팩트에서는 Claude 음성으로 읽고, 안 되면 브라우저 음성으로 읽음
 let tts = null;
 cap("tts").then(t => { tts = t; });
+// 카드 발음은 미리 녹음한 파일로 재생 (아이폰 홈 화면 앱은 기본 음성이 소리 없이 막히는 경우가 있음)
+// 오디오 파일은 무음 스위치와 상관없이 소리가 남. 파일이 없거나 실패하면 음성 합성으로 읽음
+const APP_VERSION = 8;
+const player = new Audio();
+player.preload = "none";
+if ("preservesPitch" in player) player.preservesPitch = true;
+function speakCard(c, which) {
+  const text = which === "ex" ? c.ex : c.en;
+  if (ART) { speak(text); return; }              // 아티팩트는 Claude 음성 사용
+  try { if ("speechSynthesis" in window) speechSynthesis.cancel(); } catch (e) {}
+  player.pause();
+  player.src = "audio/" + c.id + "-" + which + ".mp3";
+  player.playbackRate = Math.max(0.6, Math.min(1.4, state.settings.rate / 0.9));
+  const p = player.play();                       // 누른 그 순간에 재생 시작 (아이폰 조건)
+  if (p && p.catch) p.catch(err => {
+    if (err && err.name === "AbortError") return; // 다른 듣기를 눌러 바뀐 경우
+    speak(text);
+  });
+}
 const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const SILENT_HINT = IS_IOS
   ? "소리가 안 나면 아이폰 왼쪽 옆의 무음 스위치를 끄고 볼륨을 올려 주세요"
@@ -752,7 +771,7 @@ document.addEventListener("click", e => {
   if (act === "speakmsg") { const m = (state.chats[chatId] || [])[+a.dataset.i]; if (m) speak(m.en); return; }
   const id = a.dataset.id, c = BY_ID[id];
   if (!c) return;
-  if (act === "speak") { speak(a.dataset.which === "ex" ? c.ex : c.en); return; }
+  if (act === "speak") { speakCard(c, a.dataset.which === "ex" ? "ex" : "en"); return; }
   if (act === "chat") { openChat(id); return; }
   if (act === "claudeapp") { openClaudeApp(c); return; }
   const m = state.marks[id] || (state.marks[id] = {});

@@ -1,5 +1,5 @@
 // 카드 데이터나 화면을 고치면 아래 버전 숫자를 올려 주세요.
-const CACHE = "engcards-v7";
+const CACHE = "engcards-v8";
 const META = "engcards-meta";
 const ASSETS = ["./", "./index.html", "./app.js", "./data.js", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png"];
 
@@ -44,6 +44,8 @@ self.addEventListener("notificationclick", e => {
 // 저장된 파일을 먼저 보여 주고, 인터넷이 되면 뒤에서 새 파일로 갱신
 self.addEventListener("fetch", e => {
   if (e.request.method !== "GET" || new URL(e.request.url).origin !== location.origin) return;
+  // 발음 파일은 브라우저가 직접 받게 둠 (아이폰은 서비스워커가 대신 주면 소리가 재생되지 않음)
+  if (new URL(e.request.url).pathname.includes("/audio/")) return;
   e.respondWith(
     caches.open(CACHE).then(cache =>
       cache.match(e.request, { ignoreSearch: true }).then(hit => {
